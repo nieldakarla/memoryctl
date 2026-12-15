@@ -8,6 +8,8 @@ fastest.
 - **Small fixes** (typos, docs, an obvious bug with a test): open a pull request directly.
 - **Anything else:** comment on the issue first, or open one, and say how you plan to solve it. This matters most for
   issues labeled `help wanted`, where the design is usually still open.
+- **`good first issue when unblocked`** marks a good first issue that depends on unfinished work. Please wait: it
+  becomes a `good first issue` automatically once everything it is blocked by is closed.
 - **One issue per pull request.** If you spot something else along the way, open a separate issue or PR rather than
   widening the current one.
 

@@ -1,0 +1,57 @@
+name: Promote unblocked good first issues
+
+# An issue labeled "good first issue when unblocked" gets "good first issue" once every issue it is blocked by
+# (GitHub's "blocked by" relationship) is closed. Until then it stays out of good-first-issue lists, so newcomers
+# do not pick up work that depends on something unfinished.
+
+on:
+  issues:
+    types: [closed, labeled]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: good-first-issues
+  cancel-in-progress: false
+
+env:
+  PENDING_LABEL: good first issue when unblocked
+  READY_LABEL: good first issue
+
+jobs:
+  promote:
+    # Run when a blocker closes, when an issue gets the pending label (it may already be unblocked), or by hand.
+    if: >-
+      github.event_name != 'issues' ||
+      github.event.action == 'closed' ||
+      github.event.label.name == 'good first issue when unblocked'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Promote issues whose blockers are all closed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          owner=${GH_REPO%/*}
+          repo=${GH_REPO#*/}
+          query='query($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) {
+              issue(number: $number) { blockedBy(first: 100) { nodes { number state } } }
+            }
+          }'
+
+          gh issue list --state open --label "$PENDING_LABEL" --limit 200 --json number --jq '.[].number' |
+          while read -r number; do
+            open_blockers=$(gh api graphql -f query="$query" -f owner="$owner" -f repo="$repo" -F number="$number" \
+              --jq '[.data.repository.issue.blockedBy.nodes[] | select(.state == "OPEN") | "#\(.number)"] | join(", ")')
+            if [ -n "$open_blockers" ]; then
+              echo "#$number is still blocked by $open_blockers"
+              continue
+            fi
+            echo "#$number is unblocked: labeling it \"$READY_LABEL\""
+            gh issue edit "$number" --add-label "$READY_LABEL" --remove-label "$PENDING_LABEL"
+            gh issue comment "$number" --body "Everything this issue was blocked by is closed, so it is ready to pick up and now labeled \`$READY_LABEL\`. Comment here if you'd like to work on it."
+          done
