@@ -241,6 +241,10 @@ type SupersedeTargetError struct {
 
 func (e *SupersedeTargetError) Error() string { return e.message }
 
+// ErrItemNotFound means an item ID does not exist in the given project. An ID
+// from another project gets the same error, so callers cannot tell them apart.
+var ErrItemNotFound = errors.New("item not found in this project")
+
 func (s *Store) createItemSuperseding(ctx context.Context, input CreateItemInput, targetID int64) (*Item, error) {
 	if targetID <= 0 {
 		return nil, fmt.Errorf("supersedes item id must be positive, got %d", targetID)
@@ -359,7 +363,11 @@ func insertItem(ctx context.Context, q queryRower, input CreateItemInput) (*Item
 }
 
 func (s *Store) UpdateItemStatus(ctx context.Context, projectKey string, id int64, status string) (*Item, error) {
-	return updateItemStatus(ctx, s.pool, projectKey, id, status)
+	item, err := updateItemStatus(ctx, s.pool, projectKey, id, status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrItemNotFound
+	}
+	return item, err
 }
 
 func updateItemStatus(ctx context.Context, q queryRower, projectKey string, id int64, status string) (*Item, error) {
@@ -582,11 +590,15 @@ func (s *Store) CreateLink(ctx context.Context, input CreateLinkInput) (*Link, e
 		createdBy = "memoryctl"
 	}
 
+	// Both items must belong to the link's project: inserting nothing makes
+	// the scan fail with pgx.ErrNoRows.
 	row := s.pool.QueryRow(ctx, `
 		INSERT INTO ops_memory.memory_links (
 			project_key, from_item_id, to_item_id, link_type, metadata, created_by
 		)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		SELECT $1::text, $2::bigint, $3::bigint, $4::text, $5::jsonb, $6::text
+		WHERE EXISTS (SELECT 1 FROM ops_memory.memory_items WHERE id = $2 AND project_key = $1)
+		  AND EXISTS (SELECT 1 FROM ops_memory.memory_items WHERE id = $3 AND project_key = $1)
 		RETURNING id, project_key, from_item_id, to_item_id, link_type, metadata, created_by, created_at
 	`, input.ProjectKey, input.FromItemID, input.ToItemID, input.LinkType, []byte(metadata), createdBy)
 
@@ -602,6 +614,9 @@ func (s *Store) CreateLink(ctx context.Context, input CreateLinkInput) (*Link, e
 		&link.CreatedBy,
 		&link.CreatedAt,
 	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("create link: %w", ErrItemNotFound)
+		}
 		return nil, fmt.Errorf("create link: %w", err)
 	}
 	link.Metadata = json.RawMessage(metadataBytes)
@@ -621,10 +636,10 @@ func (s *Store) CreateRef(ctx context.Context, input CreateRefInput) (*Ref, erro
 			project_key, item_id, ref_kind, label, repo_path, symbol_name,
 			commit_sha, line_start, line_end, external_url, metadata
 		)
-		VALUES (
-			$1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''),
-			NULLIF($7, ''), $8, $9, NULLIF($10, ''), $11
-		)
+		SELECT
+			$1::text, $2::bigint, $3::text, NULLIF($4::text, ''), NULLIF($5::text, ''), NULLIF($6::text, ''),
+			NULLIF($7::text, ''), $8::integer, $9::integer, NULLIF($10::text, ''), $11::jsonb
+		WHERE EXISTS (SELECT 1 FROM ops_memory.memory_items WHERE id = $2 AND project_key = $1)
 		RETURNING id, project_key, item_id, ref_kind,
 			COALESCE(label, ''), COALESCE(repo_path, ''), COALESCE(symbol_name, ''),
 			COALESCE(commit_sha, ''), line_start, line_end,
@@ -652,6 +667,9 @@ func (s *Store) CreateRef(ctx context.Context, input CreateRefInput) (*Ref, erro
 		&metadataBytes,
 		&ref.CreatedAt,
 	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("create ref: %w", ErrItemNotFound)
+		}
 		return nil, fmt.Errorf("create ref: %w", err)
 	}
 	if lineStart.Valid {

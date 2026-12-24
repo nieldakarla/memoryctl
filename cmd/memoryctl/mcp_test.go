@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -114,7 +115,7 @@ func TestIntegrationMCPReadTools(t *testing.T) {
 	db.create("decision", "--project", project+"-other", "--title", "Other token decision")
 
 	client := db.startMCP(project)
-	if got, want := client.toolNames(), []string{"context", "record", "search"}; !slices.Equal(got, want) {
+	if got, want := client.toolNames(), []string{"context", "link", "record", "ref", "search", "set_status"}; !slices.Equal(got, want) {
 		t.Fatalf("tools/list: %v, want %v", got, want)
 	}
 
@@ -168,8 +169,8 @@ func TestMCPToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 3 {
-		t.Fatalf("tools/list: %d tools, want 3", len(result.Tools))
+	if len(result.Tools) != 6 {
+		t.Fatalf("tools/list: %d tools, want 6", len(result.Tools))
 	}
 	for _, tool := range result.Tools {
 		hints := tool.Annotations
@@ -177,8 +178,14 @@ func TestMCPToolAnnotations(t *testing.T) {
 			t.Errorf("%s: want openWorldHint false, got %+v", tool.Name, hints)
 			continue
 		}
-		if wantReadOnly := tool.Name != "record"; hints.ReadOnlyHint != wantReadOnly {
+		wantReadOnly := tool.Name == "context" || tool.Name == "search"
+		if hints.ReadOnlyHint != wantReadOnly {
 			t.Errorf("%s: readOnlyHint %v, want %v", tool.Name, hints.ReadOnlyHint, wantReadOnly)
+		}
+		// Only record and set_status change existing items; link and ref only add.
+		wantDestructive := tool.Name == "record" || tool.Name == "set_status"
+		if destructive := hints.DestructiveHint == nil || *hints.DestructiveHint; !wantReadOnly && destructive != wantDestructive {
+			t.Errorf("%s: destructiveHint %v, want %v", tool.Name, destructive, wantDestructive)
 		}
 	}
 }
@@ -270,14 +277,119 @@ func TestIntegrationMCPReadOnly(t *testing.T) {
 		t.Fatalf("tools/list: %v, want %v", got, want)
 	}
 	// An unregistered tool returns a protocol error, not a tool result.
-	_, err := client.session.CallTool(client.ctx, &mcp.CallToolParams{
-		Name: "record", Arguments: map[string]any{"type": "note", "title": "Forbidden"},
-	})
-	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
-		t.Fatalf("expected unknown tool error for record, got %v", err)
+	for tool, args := range map[string]map[string]any{
+		"record":     {"type": "note", "title": "Forbidden"},
+		"set_status": {"id": 1, "status": "archived"},
+		"link":       {"from": 1, "to": 2, "type": "relates_to"},
+		"ref":        {"item": 1, "kind": "url", "url": "https://example.com"},
+	} {
+		_, err := client.session.CallTool(client.ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+		if err == nil || !strings.Contains(err.Error(), "unknown tool") {
+			t.Fatalf("expected unknown tool error for %s, got %v", tool, err)
+		}
 	}
 	sameJSON(t, "read-only list", db.ok("list", "--project", project), before)
 	client.ok("context", nil)
 	sameJSON(t, "read-only search", client.ok("search", map[string]any{"query": "token"}),
 		db.ok("search", "--project", project, "--query", "token"))
+}
+
+// withoutGenerated decodes raw and drops the fields that differ between two
+// otherwise identical writes.
+func withoutGenerated(t *testing.T, raw string, keys ...string) map[string]any {
+	t.Helper()
+	var value map[string]any
+	decodeJSON(t, raw, &value)
+	for _, key := range append([]string{"id", "created_at"}, keys...) {
+		delete(value, key)
+	}
+	return value
+}
+
+func TestIntegrationMCPSetStatus(t *testing.T) {
+	db := requireDB(t)
+	project := uniqueProject(t)
+	blocker := db.create("blocker", "--project", project, "--title", "Staging token store is shared")
+	twin := db.create("blocker", "--project", project, "--title", "Staging token store is shared")
+	other := db.create("blocker", "--project", project+"-other", "--title", "Other project")
+	client := db.startMCP(project)
+
+	id := func(item itemJSON) string { return strconv.FormatInt(item.ID, 10) }
+	got := withoutGenerated(t, client.ok("set_status", map[string]any{"id": blocker.ID, "status": "resolved"}), "updated_at", "resolved_at")
+	want := withoutGenerated(t, db.ok("status", "--project", project, "--id", id(twin), "--status", "resolved"), "updated_at", "resolved_at")
+	if got["status"] != "resolved" || !reflect.DeepEqual(got, want) {
+		t.Errorf("set_status returned %v, CLI returned %v", got, want)
+	}
+
+	otherBefore := db.ok("list", "--project", other.ProjectKey)
+	before := db.ok("list", "--project", project)
+	client.fails("set_status", map[string]any{"id": blocker.ID, "status": "done"}, `status "done" is not one of`)
+	client.fails("set_status", map[string]any{"id": blocker.ID}, "status")
+	client.fails("set_status", map[string]any{"id": 0, "status": "archived"}, "positive")
+	// A missing item and an item outside this project must look identical.
+	foreign, foreignErr := client.call("set_status", map[string]any{"id": other.ID, "status": "archived"})
+	missing, missingErr := client.call("set_status", map[string]any{"id": 999999999, "status": "archived"})
+	if !foreignErr || !missingErr || foreign != missing || foreign != "item not found in this project" {
+		t.Fatalf("expected identical project-neutral errors, got foreign %q and missing %q", foreign, missing)
+	}
+	sameJSON(t, "failed updates", db.ok("list", "--project", project), before)
+	sameJSON(t, "other project", db.ok("list", "--project", other.ProjectKey), otherBefore)
+}
+
+func TestIntegrationMCPLink(t *testing.T) {
+	db := requireDB(t)
+	project := uniqueProject(t)
+	task := db.create("task", "--project", project, "--title", "Split the token store")
+	blocker := db.create("blocker", "--project", project, "--title", "Staging token store is shared")
+	note := db.create("note", "--project", project, "--title", "Token store notes")
+	other := db.create("blocker", "--project", project+"-other", "--title", "Other project")
+	client := db.startMCP(project)
+
+	got := withoutGenerated(t, client.ok("link", map[string]any{"from": task.ID, "to": blocker.ID, "type": "fixes", "created_by": "codex"}), "from_item_id")
+	want := withoutGenerated(t, db.ok("link", "--project", project, "--from", strconv.FormatInt(note.ID, 10),
+		"--to", strconv.FormatInt(blocker.ID, 10), "--type", "fixes", "--created-by", "codex"), "from_item_id")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("link returned %v, CLI returned %v", got, want)
+	}
+
+	link := func(from, to int64, linkType string) map[string]any {
+		return map[string]any{"from": from, "to": to, "type": linkType}
+	}
+	client.fails("link", link(task.ID, blocker.ID, "depends_on"), `type "depends_on" is not one of`)
+	client.fails("link", link(0, blocker.ID, "fixes"), "from must be a positive")
+	client.fails("link", link(task.ID, -1, "fixes"), "to must be a positive")
+	client.fails("link", link(task.ID, blocker.ID, "fixes"), "duplicate")
+	// Either end in another project fails like a missing item.
+	for _, args := range []map[string]any{
+		link(task.ID, other.ID, "relates_to"),
+		link(other.ID, task.ID, "relates_to"),
+		link(task.ID, 999999999, "relates_to"),
+	} {
+		client.fails("link", args, "create link: item not found in this project")
+	}
+}
+
+func TestIntegrationMCPRef(t *testing.T) {
+	db := requireDB(t)
+	project := uniqueProject(t)
+	decision := db.create("decision", "--project", project, "--title", "Use a token bucket per API key")
+	other := db.create("decision", "--project", project+"-other", "--title", "Other project")
+	client := db.startMCP(project)
+
+	got := withoutGenerated(t, client.ok("ref", map[string]any{
+		"item": decision.ID, "kind": "symbol", "label": "limiter", "path": "internal/limit/bucket.go",
+		"symbol": "Bucket.Take", "commit": "abc123", "line_start": 10, "line_end": 42,
+	}))
+	want := withoutGenerated(t, db.ok("ref", "--project", project, "--item", strconv.FormatInt(decision.ID, 10),
+		"--kind", "symbol", "--label", "limiter", "--path", "internal/limit/bucket.go", "--symbol", "Bucket.Take",
+		"--commit", "abc123", "--line-start", "10", "--line-end", "42"))
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ref returned %v, CLI returned %v", got, want)
+	}
+	client.ok("ref", map[string]any{"item": decision.ID, "kind": "url", "url": "https://example.com/rfc"})
+
+	client.fails("ref", map[string]any{"item": decision.ID, "kind": "branch"}, `kind "branch" is not one of`)
+	client.fails("ref", map[string]any{"item": 0, "kind": "url"}, "positive")
+	client.fails("ref", map[string]any{"item": other.ID, "kind": "url"}, "create ref: item not found in this project")
+	client.fails("ref", map[string]any{"item": 999999999, "kind": "url"}, "create ref: item not found in this project")
 }
