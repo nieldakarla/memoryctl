@@ -233,6 +233,14 @@ func (s *Store) CreateItem(ctx context.Context, input CreateItemInput) (*Item, e
 	return s.createItemSuperseding(ctx, input, *input.SupersedesItemID)
 }
 
+// SupersedeTargetError means the target is missing or belongs to another project.
+// Its detailed message is for the CLI. Project-scoped callers should hide it.
+type SupersedeTargetError struct {
+	message string
+}
+
+func (e *SupersedeTargetError) Error() string { return e.message }
+
 func (s *Store) createItemSuperseding(ctx context.Context, input CreateItemInput, targetID int64) (*Item, error) {
 	if targetID <= 0 {
 		return nil, fmt.Errorf("supersedes item id must be positive, got %d", targetID)
@@ -254,13 +262,13 @@ func (s *Store) createItemSuperseding(ctx context.Context, input CreateItemInput
 	`, targetID).Scan(&targetProject, &targetStatus)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("supersede target item %d does not exist", targetID)
+			return nil, &SupersedeTargetError{message: fmt.Sprintf("supersede target item %d does not exist", targetID)}
 		}
 		return nil, fmt.Errorf("lookup supersede target item %d: %w", targetID, err)
 	}
 
 	if targetProject != input.ProjectKey {
-		return nil, fmt.Errorf("cannot supersede item %d: belongs to project %q, not %q", targetID, targetProject, input.ProjectKey)
+		return nil, &SupersedeTargetError{message: fmt.Sprintf("cannot supersede item %d: belongs to project %q, not %q", targetID, targetProject, input.ProjectKey)}
 	}
 	if targetStatus == "superseded" {
 		return nil, fmt.Errorf("cannot supersede item %d: target item is already superseded", targetID)

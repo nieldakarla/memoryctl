@@ -56,16 +56,8 @@ func main() {
 		err = runRenameProject(ctx, args)
 	case "add":
 		err = runAdd(ctx, args)
-	case "checkpoint":
-		err = runQuickAdd(ctx, args, quickAddDefaults{ItemType: "checkpoint", DefaultStatus: "active", DefaultTags: []string{"checkpoint"}, SetCheckpointNow: true})
-	case "decision":
-		err = runQuickAdd(ctx, args, quickAddDefaults{ItemType: "decision", DefaultStatus: "verified", DefaultTags: []string{"decision"}})
-	case "blocker":
-		err = runQuickAdd(ctx, args, quickAddDefaults{ItemType: "blocker", DefaultStatus: "blocked", DefaultTags: []string{"blocker"}})
-	case "task":
-		err = runQuickAdd(ctx, args, quickAddDefaults{ItemType: "task", DefaultStatus: "open", DefaultTags: []string{"task"}})
-	case "note":
-		err = runQuickAdd(ctx, args, quickAddDefaults{ItemType: "note", DefaultStatus: "active", DefaultTags: []string{"note"}})
+	case "checkpoint", "decision", "blocker", "task", "note":
+		err = runQuickAdd(ctx, args, command)
 	case "list":
 		err = runList(ctx, args)
 	case "chunk-items":
@@ -132,7 +124,7 @@ Usage:
   memoryctl status --project key --id n --status value
   memoryctl link --project key --from n --to n --type relation [flags]
   memoryctl ref --project key --item n --kind file|symbol|commit|doc|test|log|issue|url [flags]
-  memoryctl mcp --project key
+  memoryctl mcp --project key [--read-only]
   memoryctl import-handoff --project key --file path/to/handoff.md [--rules rules.json] [flags]
   memoryctl purge-imports --project key [--source-kind handoff_import] --yes
 
@@ -747,18 +739,42 @@ func runRef(ctx context.Context, args []string) error {
 	return printJSON(ref)
 }
 
-type quickAddDefaults struct {
-	ItemType         string
-	DefaultStatus    string
-	DefaultTags      []string
-	SetCheckpointNow bool
+var quickAddStatus = map[string]string{
+	"decision":   "verified",
+	"blocker":    "blocked",
+	"task":       "open",
+	"note":       "active",
+	"checkpoint": "active",
 }
 
-func runQuickAdd(ctx context.Context, args []string, defaults quickAddDefaults) error {
-	fs := newFlagSet(defaults.ItemType)
+// quickAddInput applies the same defaults to the CLI shortcuts and MCP record.
+func quickAddInput(projectKey, itemType, title, tags string) (projectmemory.CreateItemInput, error) {
+	input := projectmemory.CreateItemInput{
+		ProjectKey: projectKey,
+		ItemType:   itemType,
+		Status:     quickAddStatus[itemType],
+		SourceKind: "manual",
+		Title:      title,
+		Tags:       mergeCSVTags([]string{itemType}, tags),
+	}
+	if input.Status == "" {
+		return input, fmt.Errorf("unsupported record type %q", itemType)
+	}
+	if itemType == "checkpoint" {
+		now := time.Now().UTC()
+		input.CheckpointedAt = &now
+	}
+	if projectKey == "" || title == "" {
+		return input, fmt.Errorf("%s requires --project and --title", itemType)
+	}
+	return input, nil
+}
+
+func runQuickAdd(ctx context.Context, args []string, itemType string) error {
+	fs := newFlagSet(itemType)
 	projectKey := fs.String("project", "", "project key")
 	title := fs.String("title", "", "title")
-	status := fs.String("status", defaults.DefaultStatus, "status")
+	status := fs.String("status", quickAddStatus[itemType], "status")
 	summary := fs.String("summary", "", "summary")
 	body := fs.String("body", "", "body markdown")
 	bodyFile := fs.String("body-file", "", "read body markdown from file")
@@ -775,29 +791,32 @@ func runQuickAdd(ctx context.Context, args []string, defaults quickAddDefaults) 
 		return err
 	}
 
-	if *projectKey == "" || *title == "" {
-		return fmt.Errorf("%s requires --project and --title", defaults.ItemType)
-	}
-
-	bodyValue, err := resolveBody(*body, *bodyFile)
+	input, err := quickAddInput(*projectKey, itemType, *title, *tags)
 	if err != nil {
 		return err
 	}
-	metadataValue, err := parseJSON(*metadata)
+	input.Status = *status
+	input.Summary = *summary
+	input.Platform = *platform
+	input.Area = *area
+	input.Branch = *branch
+	input.HeadSHA = *headSHA
+	input.CreatedBy = *createdBy
+	input.AssignedTo = *assignedTo
+	input.BodyMD, err = resolveBody(*body, *bodyFile)
+	if err != nil {
+		return err
+	}
+	input.Metadata, err = parseJSON(*metadata)
 	if err != nil {
 		return fmt.Errorf("invalid --metadata: %w", err)
 	}
-
-	var checkpointedAtValue *time.Time
 	if strings.TrimSpace(*checkpointedAt) != "" {
 		parsed, err := time.Parse(time.RFC3339, *checkpointedAt)
 		if err != nil {
 			return fmt.Errorf("parse --checkpointed-at: %w", err)
 		}
-		checkpointedAtValue = &parsed
-	} else if defaults.SetCheckpointNow {
-		now := time.Now().UTC()
-		checkpointedAtValue = &now
+		input.CheckpointedAt = &parsed
 	}
 
 	store, err := openStore(ctx)
@@ -806,24 +825,7 @@ func runQuickAdd(ctx context.Context, args []string, defaults quickAddDefaults) 
 	}
 	defer store.Close()
 
-	item, err := store.CreateItem(ctx, projectmemory.CreateItemInput{
-		ProjectKey:     *projectKey,
-		ItemType:       defaults.ItemType,
-		Status:         *status,
-		Title:          *title,
-		Summary:        *summary,
-		BodyMD:         bodyValue,
-		Platform:       *platform,
-		Area:           *area,
-		Tags:           mergeCSVTags(defaults.DefaultTags, *tags),
-		Branch:         *branch,
-		HeadSHA:        *headSHA,
-		SourceKind:     "manual",
-		CreatedBy:      *createdBy,
-		AssignedTo:     *assignedTo,
-		CheckpointedAt: checkpointedAtValue,
-		Metadata:       metadataValue,
-	})
+	item, err := store.CreateItem(ctx, input)
 	if err != nil {
 		return err
 	}

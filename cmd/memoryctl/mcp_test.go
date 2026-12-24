@@ -114,7 +114,7 @@ func TestIntegrationMCPReadTools(t *testing.T) {
 	db.create("decision", "--project", project+"-other", "--title", "Other token decision")
 
 	client := db.startMCP(project)
-	if got, want := client.toolNames(), []string{"context", "search"}; !slices.Equal(got, want) {
+	if got, want := client.toolNames(), []string{"context", "record", "search"}; !slices.Equal(got, want) {
 		t.Fatalf("tools/list: %v, want %v", got, want)
 	}
 
@@ -147,4 +147,103 @@ func TestIntegrationMCPReadTools(t *testing.T) {
 	client.fails("search", map[string]any{}, "query")
 	client.fails("search", map[string]any{"query": "token", "project": project + "-other"}, "project")
 	client.ok("context", nil)
+}
+
+func TestIntegrationMCPRecord(t *testing.T) {
+	env := requireDB(t).env
+	for _, kind := range []string{"decision", "blocker", "task", "note", "checkpoint"} {
+		t.Run(kind, func(t *testing.T) {
+			db := testDB{t: t, env: env}
+			project := uniqueProject(t)
+			client := db.startMCP(project)
+			title := "Token bucket " + kind
+			result := client.ok("record", map[string]any{
+				"type": kind, "title": title, "body": "Limit bursts", "tags": "api, burst,api",
+				"area": "gateway", "created_by": "codex",
+			})
+			sameJSON(t, "stored item", db.ok("list", "--project", project), "["+result+"]")
+			cli := db.ok(kind, "--project", project, "--title", title, "--body", "Limit bursts",
+				"--tags", "api, burst,api", "--area", "gateway", "--created-by", "codex")
+
+			// Compare the full CLI result apart from generated IDs and times.
+			var got, want map[string]any
+			decodeJSON(t, result, &got)
+			decodeJSON(t, cli, &want)
+			if (got["checkpointed_at"] != nil) != (kind == "checkpoint") {
+				t.Errorf("unexpected checkpoint time for %s: %v", kind, got["checkpointed_at"])
+			}
+			for _, key := range []string{"id", "created_at", "updated_at", "checkpointed_at"} {
+				delete(got, key)
+				delete(want, key)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("record returned %s, CLI returned %s", result, cli)
+			}
+		})
+	}
+}
+
+func TestIntegrationMCPRecordSupersedes(t *testing.T) {
+	db := requireDB(t)
+	project := uniqueProject(t)
+	client := db.startMCP(project)
+	old := db.create("decision", "--project", project, "--title", "Use RabbitMQ")
+	other := db.create("decision", "--project", project+"-other", "--title", "Other project")
+	before := db.ok("list", "--project", project)
+	otherBefore := db.ok("list", "--project", other.ProjectKey)
+
+	client.fails("record", map[string]any{"type": "issue", "title": "Unsupported"}, "type")
+	client.fails("record", map[string]any{"type": "note"}, "title")
+	client.fails("record", map[string]any{"type": "note", "title": ""}, "title")
+	client.fails("record", map[string]any{"type": "note", "title": "Override", "project": other.ProjectKey}, "project")
+	replace := func(id int64, title string) map[string]any {
+		return map[string]any{"type": "decision", "title": title, "supersedes": id}
+	}
+	client.fails("record", replace(0, "Zero"), "positive")
+	client.fails("record", replace(-1, "Negative"), "positive")
+	// A missing target and a target outside this project must look identical.
+	foreign, foreignErr := client.call("record", replace(other.ID, "Wrong project"))
+	missing, missingErr := client.call("record", replace(999999999, "Missing"))
+	if !foreignErr || !missingErr || foreign != missing || foreign != "supersede target not found in this project" {
+		t.Fatalf("expected identical project-neutral errors, got foreign %q and missing %q", foreign, missing)
+	}
+	// PostgreSQL rejects a NUL in text during the insert, after the target is locked.
+	client.fails("record", replace(old.ID, "Invalid\x00title"), "insert superseding item")
+	sameJSON(t, "failed writes", db.ok("list", "--project", project), before)
+	sameJSON(t, "other project", db.ok("list", "--project", other.ProjectKey), otherBefore)
+
+	var replacement itemJSON
+	decodeJSON(t, client.ok("record", replace(old.ID, "Use Kafka")), &replacement)
+	if replacement.SupersedesID == nil || *replacement.SupersedesID != old.ID || replacement.Status != "verified" {
+		t.Fatalf("unexpected replacement: %+v", replacement)
+	}
+	client.fails("record", replace(old.ID, "Use NATS"), "already superseded")
+	var items []itemJSON
+	decodeJSON(t, db.ok("list", "--project", project), &items)
+	target, ok := findItem(items, old.ID)
+	if !ok || target.Status != "superseded" || len(items) != 2 || !hasID(items, replacement.ID) {
+		t.Fatalf("expected one replacement and its superseded target, got %+v", items)
+	}
+}
+
+func TestIntegrationMCPReadOnly(t *testing.T) {
+	db := requireDB(t)
+	project := uniqueProject(t)
+	db.create("note", "--project", project, "--title", "Token limit")
+	before := db.ok("list", "--project", project)
+	client := db.startMCP(project, "--read-only")
+	if got, want := client.toolNames(), []string{"context", "search"}; !slices.Equal(got, want) {
+		t.Fatalf("tools/list: %v, want %v", got, want)
+	}
+	// An unregistered tool returns a protocol error, not a tool result.
+	_, err := client.session.CallTool(client.ctx, &mcp.CallToolParams{
+		Name: "record", Arguments: map[string]any{"type": "note", "title": "Forbidden"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("expected unknown tool error for record, got %v", err)
+	}
+	sameJSON(t, "read-only list", db.ok("list", "--project", project), before)
+	client.ok("context", nil)
+	sameJSON(t, "read-only search", client.ok("search", map[string]any{"query": "token"}),
+		db.ok("search", "--project", project, "--query", "token"))
 }

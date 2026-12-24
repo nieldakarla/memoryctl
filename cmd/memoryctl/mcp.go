@@ -21,6 +21,7 @@ const commandTimeout = 30 * time.Second
 func runMCP(ctx context.Context, args []string) error {
 	fs := newFlagSet("mcp")
 	projectKey := fs.String("project", "", "project key, fixed for every tool call")
+	readOnly := fs.Bool("read-only", false, "register only context and search")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -36,10 +37,10 @@ func runMCP(ctx context.Context, args []string) error {
 	}
 	defer store.Close()
 
-	return newMCPServer(store, *projectKey).Run(ctx, &mcp.StdioTransport{})
+	return newMCPServer(store, *projectKey, *readOnly).Run(ctx, &mcp.StdioTransport{})
 }
 
-func newMCPServer(store *projectmemory.Store, projectKey string) *mcp.Server {
+func newMCPServer(store *projectmemory.Store, projectKey string, readOnly bool) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "memoryctl",
 		Version: strings.TrimPrefix(versionString(), "memoryctl "),
@@ -49,6 +50,9 @@ func newMCPServer(store *projectmemory.Store, projectKey string) *mcp.Server {
 		Capabilities: &mcp.ServerCapabilities{},
 	})
 	addReadTools(server, store, projectKey)
+	if !readOnly {
+		addRecordTool(server, store, projectKey)
+	}
 	return server
 }
 
@@ -96,6 +100,41 @@ func addReadTools(server *mcp.Server, store *projectmemory.Store, projectKey str
 			Status:     input.Status,
 			Limit:      input.Limit,
 		})
+	})
+}
+
+type recordToolInput struct {
+	Type       string `json:"type" jsonschema:"decision, blocker, task, note or checkpoint"`
+	Title      string `json:"title" jsonschema:"short title for the item"`
+	Body       string `json:"body,omitempty" jsonschema:"details in Markdown"`
+	Tags       string `json:"tags,omitempty" jsonschema:"comma-separated tags in addition to the item type"`
+	Area       string `json:"area,omitempty" jsonschema:"workstream, for example api or web"`
+	CreatedBy  string `json:"created_by,omitempty" jsonschema:"agent name (default memoryctl)"`
+	Supersedes *int64 `json:"supersedes,omitempty" jsonschema:"ID of the item to mark superseded in the same transaction"`
+}
+
+func addRecordTool(server *mcp.Server, store *projectmemory.Store, projectKey string) {
+	addTool(server, &mcp.Tool{
+		Name: "record",
+		Description: "Search before creating an item. Record only what a future contributor needs and cannot recover from code or git log: " +
+			"decisions with reasons, non-obvious bugs with their cause and prevention (note), blockers with a next action, " +
+			"or concrete tasks not tracked elsewhere. When a decision changes, pass its old ID as supersedes to avoid two live decisions. " +
+			"After durable progress, write one concise checkpoint with verified state, open blockers and the next step. Refer to items by ID.",
+	}, func(ctx context.Context, input recordToolInput) (any, error) {
+		item, err := quickAddInput(projectKey, input.Type, input.Title, input.Tags)
+		if err != nil {
+			return nil, err
+		}
+		item.BodyMD = input.Body
+		item.Area = input.Area
+		item.CreatedBy = input.CreatedBy
+		item.SupersedesItemID = input.Supersedes
+		created, err := store.CreateItem(ctx, item)
+		var targetErr *projectmemory.SupersedeTargetError
+		if errors.As(err, &targetErr) {
+			return nil, errors.New("supersede target not found in this project")
+		}
+		return created, err
 	})
 }
 
