@@ -129,8 +129,9 @@ be short:
 ```markdown
 ## Project memory
 
-Use the memoryctl MCP tools for project memory. Call `context` with the topic before meaningful work, pass `created_by: claude`
-when you write, and leave one checkpoint when a session produced durable progress.
+Use the memoryctl MCP tools for project memory. Call `context` with the topic before meaningful work, pass
+`created_by: claude` (in `AGENTS.md`, your agent's name, such as `codex`) to `record` and `link`, and leave one
+checkpoint when a session produced durable progress.
 ```
 
 Keep `MEMORY_WORKFLOW.md` if you want project-specific rules, such as your areas or what counts as a decision.
