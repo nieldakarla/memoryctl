@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,7 @@ func newMCPServer(store *projectmemory.Store, projectKey string, readOnly bool) 
 	addReadTools(server, store, projectKey)
 	if !readOnly {
 		addRecordTool(server, store, projectKey)
+		addUpdateTools(server, store, projectKey)
 	}
 	return server
 }
@@ -138,6 +140,121 @@ func addRecordTool(server *mcp.Server, store *projectmemory.Store, projectKey st
 			return nil, errors.New("supersede target not found in this project")
 		}
 		return created, err
+	})
+}
+
+type setStatusToolInput struct {
+	ID     int64  `json:"id" jsonschema:"ID of the item to update"`
+	Status string `json:"status" jsonschema:"new status: open, active, blocked, watching, proposed, resolved, verified, superseded or archived"`
+}
+
+type linkToolInput struct {
+	From      int64  `json:"from" jsonschema:"ID of the item the link starts from"`
+	To        int64  `json:"to" jsonschema:"ID of the item the link points to"`
+	Type      string `json:"type" jsonschema:"relates_to, blocks, blocked_by, caused_by, fixes, validates, implements, duplicates, supersedes or spawned_from"`
+	CreatedBy string `json:"created_by,omitempty" jsonschema:"agent name (default memoryctl)"`
+}
+
+type refToolInput struct {
+	Item      int64  `json:"item" jsonschema:"ID of the item the reference belongs to"`
+	Kind      string `json:"kind" jsonschema:"file, symbol, commit, doc, test, log, issue or url"`
+	Label     string `json:"label,omitempty" jsonschema:"short description of the reference"`
+	Path      string `json:"path,omitempty" jsonschema:"path in the repository"`
+	Symbol    string `json:"symbol,omitempty" jsonschema:"function, type or other symbol name"`
+	Commit    string `json:"commit,omitempty" jsonschema:"commit SHA"`
+	LineStart *int32 `json:"line_start,omitempty" jsonschema:"first line in path"`
+	LineEnd   *int32 `json:"line_end,omitempty" jsonschema:"last line in path"`
+	URL       string `json:"url,omitempty" jsonschema:"external URL"`
+}
+
+// Values allowed by the CHECK constraints in schema/schema.sql.
+var (
+	allowedLinkTypes = []string{"relates_to", "blocks", "blocked_by", "caused_by", "fixes", "validates", "implements", "duplicates", "supersedes", "spawned_from"}
+	allowedRefKinds  = []string{"file", "symbol", "commit", "doc", "test", "log", "issue", "url"}
+)
+
+func checkAllowed(field, value string, allowed []string) error {
+	if !slices.Contains(allowed, value) {
+		return fmt.Errorf("%s %q is not one of %s", field, value, strings.Join(allowed, ", "))
+	}
+	return nil
+}
+
+func checkItemID(field string, id int64) error {
+	if id <= 0 {
+		return fmt.Errorf("%s must be a positive item ID", field)
+	}
+	return nil
+}
+
+func addUpdateTools(server *mcp.Server, store *projectmemory.Store, projectKey string) {
+	closedWorld := false
+	additive := false
+
+	addTool(server, &mcp.Tool{
+		Name: "set_status",
+		Description: "Change an item's status. Use it to close a blocker as resolved once it is fixed, mark a task resolved " +
+			"when done, or archive an item that no longer applies. To replace a decision, record a new one with supersedes instead.",
+		// DestructiveHint keeps its default (true): it changes an existing item.
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: &closedWorld},
+	}, func(ctx context.Context, input setStatusToolInput) (any, error) {
+		if err := checkItemID("id", input.ID); err != nil {
+			return nil, err
+		}
+		if err := checkAllowed("status", input.Status, allowedStatuses); err != nil {
+			return nil, err
+		}
+		return store.UpdateItemStatus(ctx, projectKey, input.ID, input.Status)
+	})
+
+	addTool(server, &mcp.Tool{
+		Name: "link",
+		Description: "Link two items, for example a task that fixes a blocker or a note on what caused a bug. " +
+			"Read the link as: from <type> to.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &additive, OpenWorldHint: &closedWorld},
+	}, func(ctx context.Context, input linkToolInput) (any, error) {
+		if err := checkItemID("from", input.From); err != nil {
+			return nil, err
+		}
+		if err := checkItemID("to", input.To); err != nil {
+			return nil, err
+		}
+		if err := checkAllowed("type", input.Type, allowedLinkTypes); err != nil {
+			return nil, err
+		}
+		return store.CreateLink(ctx, projectmemory.CreateLinkInput{
+			ProjectKey: projectKey,
+			FromItemID: input.From,
+			ToItemID:   input.To,
+			LinkType:   input.Type,
+			CreatedBy:  input.CreatedBy,
+		})
+	})
+
+	addTool(server, &mcp.Tool{
+		Name: "ref",
+		Description: "Attach a reference to an item: the file, symbol, commit, test, log, issue or URL it is about, " +
+			"so a later session can find the code behind a decision or blocker.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &additive, OpenWorldHint: &closedWorld},
+	}, func(ctx context.Context, input refToolInput) (any, error) {
+		if err := checkItemID("item", input.Item); err != nil {
+			return nil, err
+		}
+		if err := checkAllowed("kind", input.Kind, allowedRefKinds); err != nil {
+			return nil, err
+		}
+		return store.CreateRef(ctx, projectmemory.CreateRefInput{
+			ProjectKey:  projectKey,
+			ItemID:      input.Item,
+			RefKind:     input.Kind,
+			Label:       input.Label,
+			RepoPath:    input.Path,
+			SymbolName:  input.Symbol,
+			CommitSHA:   input.Commit,
+			LineStart:   input.LineStart,
+			LineEnd:     input.LineEnd,
+			ExternalURL: input.URL,
+		})
 	})
 }
 
