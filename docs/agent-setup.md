@@ -12,6 +12,9 @@ There are three pieces. Use the ones your tools support.
    filling every session's context with them.
 3. **Optionally, a Claude Code skill** that carries the commands, loaded only when memory is relevant.
 
+Agents can run the CLI, or call memoryctl's tools through its [MCP server](#mcp-server). The workflow file and the
+pointer are useful either way.
+
 ## 1. Pick a project key and an environment
 
 Choose one project key per repository (for example `acme-api`) and use it everywhere. Several repositories can share
@@ -60,6 +63,82 @@ Make sure the sandbox lets the agent reach the database: memoryctl needs a netwo
 with the exact commands. Copy the `memoryctl` folder to `.claude/skills/` in your repository (or `~/.claude/skills/` for
 all projects) and replace `<project-key>`. With the skill installed, the `CLAUDE.md` pointer can shrink to one line
 ("Use the memoryctl skill for project memory; project key `acme-api`.").
+
+## MCP server
+
+`memoryctl mcp` serves project memory as MCP tools, so an agent calls `context` or `record` directly instead of
+building shell commands and parsing their output. Your MCP client starts it as a local process over stdin/stdout;
+it listens on no port.
+
+The server is started for one project, fixed with `--project`: every tool reads and writes that project, and an agent
+cannot pass another one. It needs `MEMORY_DATABASE_URL` (or `--db`) like any other command, and does not create the
+schema: run `memoryctl init` once first.
+
+| Tool | Use it to |
+|---|---|
+| `context` | load the latest checkpoint, open blockers, recent decisions and active tasks before working |
+| `search` | find an earlier decision, blocker or task by its words |
+| `record` | create a decision, blocker, task, note or checkpoint, superseding an old decision if needed |
+| `set_status` | resolve a blocker or task, or archive an item that no longer applies |
+| `link` | relate two items, for example a task that `fixes` a blocker |
+| `ref` | point an item at a file, symbol, commit, test, log, issue or URL |
+
+### Claude Code
+
+```bash
+claude mcp add memoryctl -- memoryctl mcp --project acme-api
+claude mcp get memoryctl          # Status: ✔ Connected
+```
+
+The server inherits the environment Claude Code was started in, so `MEMORY_DATABASE_URL` from your shell profile is
+enough. Otherwise pass it with `-e MEMORY_DATABASE_URL=...` before `--`. By default `claude mcp add` stores the server in
+your local config, for this project only; `--scope project` writes it to a `.mcp.json` file to commit for your team, so keep passwords out of
+it.
+
+### Codex
+
+```bash
+codex mcp add memoryctl --env MEMORY_DATABASE_URL=postgres://memory:memory@localhost:5433/memory \
+  -- memoryctl mcp --project acme-api
+```
+
+or, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.memoryctl]
+command = "memoryctl"
+args = ["mcp", "--project", "acme-api"]
+
+[mcp_servers.memoryctl.env]
+MEMORY_DATABASE_URL = "postgres://memory:memory@localhost:5433/memory"
+```
+
+Pass the URL explicitly: do not rely on Codex forwarding your shell environment to the server.
+
+### Read-only
+
+`memoryctl mcp --project acme-api --read-only` registers only `context` and `search`. Use it for an agent that should
+use memory but not change it, such as a reviewer. Without it, clients that ask before each tool call still let you
+approve every write.
+
+### Shorter instructions
+
+The tools carry the rules for what to record in their descriptions, so the pointer in `CLAUDE.md` or `AGENTS.md` can
+be short:
+
+```markdown
+## Project memory
+
+Use the memoryctl MCP tools for project memory. Call `context` with the topic before meaningful work, pass `created_by: claude`
+when you write, and leave one checkpoint when a session produced durable progress.
+```
+
+Keep `MEMORY_WORKFLOW.md` if you want project-specific rules, such as your areas or what counts as a decision.
+
+### Try it
+
+Start a new session in the repository and ask the agent to load project memory for a topic. It calls `context`. Then
+ask it to record a decision; it calls `record`, and `memoryctl list --project acme-api` shows the new item.
 
 ## What good memory looks like
 

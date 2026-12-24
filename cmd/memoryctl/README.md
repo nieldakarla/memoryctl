@@ -4,7 +4,8 @@
 project in PostgreSQL, so coding agents (and people) can load a compact context before working instead of
 rediscovering it.
 
-It runs no server and calls no external service.
+It listens on no network port and calls no external service. `memoryctl mcp` serves the same memory to MCP clients
+over stdin/stdout.
 
 ## Commands
 
@@ -29,6 +30,7 @@ It runs no server and calls no external service.
 - `import-handoff`: parse a Markdown handoff into a checkpoint plus linked section items
 - `purge-imports`: safely delete imported handoff records by `source_kind`
 - `rename-project`: move every record from one project key to another, in one transaction
+- `mcp`: serve project memory as MCP tools over stdio (see [MCP server](#mcp-server))
 
 ## Database selection
 
@@ -182,6 +184,33 @@ memoryctl embed-sync --project acme-api --provider command --model e5-small --mi
 ```
 
 `--limit` defaults to 200 chunks per run; use `--limit` and `--offset` to cover a larger project.
+
+## MCP server
+
+`memoryctl mcp --project <key>` runs an [MCP](https://modelcontextprotocol.io) server over stdin/stdout, for an MCP
+client such as Claude Code or Codex to start. Setup for both is in
+[`docs/agent-setup.md`](../../docs/agent-setup.md#mcp-server).
+
+Flags:
+
+- `--project key` (required): the project every tool call reads and writes. Tools take no project argument, so an
+  agent cannot reach another project.
+- `--read-only`: register only `context` and `search`.
+- `--db url`: as for every command; otherwise `MEMORY_DATABASE_URL`.
+
+Tools, each returning the JSON the matching command prints:
+
+| Tool | Matches | Registered with `--read-only` |
+|---|---|---|
+| `context` | `context [--query]` | yes |
+| `search` | `search --query [--type] [--status] [--limit]` | yes |
+| `record` | `decision`, `blocker`, `task`, `note`, `checkpoint`, with `supersedes` | no |
+| `set_status` | `status --id --status` | no |
+| `link` | `link --from --to --type [--created-by]` | no |
+| `ref` | `ref --item --kind` with label, path, symbol, commit, lines and URL | no |
+
+An item ID from another project gets the same error as a missing one. The server writes nothing but the protocol to
+stdout; errors go to stderr.
 
 ## Daily workflow
 

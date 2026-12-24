@@ -27,8 +27,9 @@ memoryctl stores only that missing part:
 - **checkpoints**: where a session left off, written for the next one;
 - links between items, and refs to files, symbols, commits, tests and URLs.
 
-Agents load it with one command at the start of a task and write to it with one command per record. Everything stays
-in your PostgreSQL; there is no server, and nothing is sent to an external API.
+Agents load it with one command at the start of a task and write to it with one command per record, either through
+the CLI or as tools of `memoryctl mcp`, a local MCP server. Everything stays in your PostgreSQL; nothing listens on the
+network, and nothing is sent to an external API.
 
 It has been used daily for seven months (April to November 2026) on a production project, where Codex, Claude and its
 author wrote 799 items.
@@ -78,6 +79,7 @@ All commands take `--project <key>` (except `init` and `vector-init`), accept `-
 | `chunk-items`, `embed-sync`, `semantic-search` | Optional semantic search over embeddings ([details](cmd/memoryctl/README.md#embeddings-workflow)). |
 | `import-handoff --file handoff.md` | Turn an existing Markdown handoff document into linked items. |
 | `purge-imports`, `rename-project` | Maintenance. Both ask for `--yes`. |
+| `mcp [--read-only]` | Serve `context`, `search`, `record`, `set_status`, `link` and `ref` as MCP tools over stdio ([setup](docs/agent-setup.md#mcp-server)). |
 
 The full reference is in [`cmd/memoryctl/README.md`](cmd/memoryctl/README.md); the data model is in
 [`schema/README.md`](schema/README.md).
@@ -89,6 +91,7 @@ The CLI is the easy part; the instructions that make agents use it well are the 
 
 - a [`MEMORY_WORKFLOW.md`](docs/MEMORY_WORKFLOW.md) template: when to load context, what to record and what not to;
 - snippets for `CLAUDE.md` (Claude Code) and `AGENTS.md` (Codex and others);
+- [MCP server setup](docs/agent-setup.md#mcp-server) for Claude Code and Codex, as an alternative to shelling out;
 - a [Claude Code skill](integrations/claude-code/memoryctl/SKILL.md).
 
 [docs/example-session.md](docs/example-session.md) walks through two agent sessions on one task, with real output.
@@ -112,7 +115,6 @@ See [the embeddings section](cmd/memoryctl/README.md#embeddings-workflow) for th
   for millions. The optional pgvector column (`vector-init`) is fixed at 1536 dimensions and stays empty for
   models that produce another size.
 - **No access control.** Anyone who can connect to the database can read and write every project in it.
-- **Agents shell out.** There is no MCP server yet; agents run the CLI and read its JSON.
 
 ## Development
 
