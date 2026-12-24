@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -37,21 +38,25 @@ func (s *Store) InitVectorSchema(ctx context.Context, explicitPath string) error
 	return s.execStatements(ctx, sqlText, "apply vector schema statement")
 }
 
-func (s *Store) HasVectorColumn(ctx context.Context) (bool, error) {
-	var exists bool
+// vectorColumnDimensions returns the size of the optional pgvector column, or 0
+// if vector-init has not created it.
+func (s *Store) vectorColumnDimensions(ctx context.Context) (int, error) {
+	var dimensions int
+	// For pgvector columns, atttypmod is the declared number of dimensions.
 	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM information_schema.columns
-			WHERE table_schema = 'ops_memory'
-			  AND table_name = 'memory_chunks'
-			  AND column_name = 'embedding'
-		)
-	`).Scan(&exists)
-	if err != nil {
-		return false, fmt.Errorf("check vector column: %w", err)
+		SELECT atttypmod
+		FROM pg_attribute
+		WHERE attrelid = to_regclass('ops_memory.memory_chunks')
+		  AND attname = 'embedding'
+		  AND NOT attisdropped
+	`).Scan(&dimensions)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
 	}
-	return exists, nil
+	if err != nil {
+		return 0, fmt.Errorf("check vector column: %w", err)
+	}
+	return dimensions, nil
 }
 
 func (s *Store) ReplaceChunksForItem(ctx context.Context, projectKey string, itemID int64, chunks []CreateChunkInput) error {
@@ -132,13 +137,20 @@ func (s *Store) UpdateChunkEmbedding(ctx context.Context, projectKey string, chu
 		return nil, fmt.Errorf("encode embedding: %w", err)
 	}
 	dimension := len(vector)
-	hasVectorColumn, err := s.HasVectorColumn(ctx)
+	columnDimensions, err := s.vectorColumnDimensions(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	var row pgx.Row
-	if hasVectorColumn {
+	if columnDimensions != 0 {
+		// The column only accepts vectors of its own size. For any other size,
+		// clear it, so it never keeps the vector of a previous model.
+		var columnValue *string
+		if dimension == columnDimensions {
+			literal := vectorLiteral(vector)
+			columnValue = &literal
+		}
 		row = s.pool.QueryRow(ctx, `
 			UPDATE ops_memory.memory_chunks
 			SET
@@ -152,7 +164,7 @@ func (s *Store) UpdateChunkEmbedding(ctx context.Context, projectKey string, chu
 			RETURNING id, project_key, item_id, chunk_index, chunk_text,
 				token_estimate, COALESCE(embedding_model, ''), embedding_dimensions,
 				embedding_json, metadata, created_at
-		`, chunkID, projectKey, model, dimension, vectorJSON, metadata, vectorLiteral(vector))
+		`, chunkID, projectKey, model, dimension, vectorJSON, metadata, columnValue)
 	} else {
 		row = s.pool.QueryRow(ctx, `
 			UPDATE ops_memory.memory_chunks

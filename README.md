@@ -109,8 +109,8 @@ See [the embeddings section](cmd/memoryctl/README.md#embeddings-workflow) for th
 - **Full-text search does not stem.** It uses PostgreSQL's `simple` configuration so it works in any language, which
   means `limiting` does not match `limit`. Query with base words.
 - **Semantic search scans in memory.** It scores all of a project's embeddings in Go: fine for thousands of chunks, not
-  for millions. The optional pgvector column (`vector-init`) is fixed at 1536 dimensions; skip it if your model
-  produces another size.
+  for millions. The optional pgvector column (`vector-init`) is fixed at 1536 dimensions and stays empty for
+  models that produce another size.
 - **No access control.** Anyone who can connect to the database can read and write every project in it.
 - **Agents shell out.** There is no MCP server yet; agents run the CLI and read its JSON.
 

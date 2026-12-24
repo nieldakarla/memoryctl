@@ -30,6 +30,6 @@ constraints in `schema.sql`.
 `vector-init` is not needed for semantic search: `semantic-search` scores the embeddings stored in
 `embedding_json` in Go. The `vector(1536)` column is filled only to allow SQL-side similarity queries later.
 
-Its dimension is fixed at 1536, the size of the built-in `hash` embedder. If you use an external model with another
-dimension (for example 384 or 768), skip `vector-init`: once the column exists, `embed-sync` writes every vector to it and
-PostgreSQL rejects vectors of any other size.
+Its dimension is fixed at 1536, the size of the built-in `hash` embedder. With an external model of another dimension (for
+example 384 or 768), `embed-sync` stores the embeddings in `embedding_json` and leaves the column `NULL`, so
+`vector-init` has no benefit for that model, but does no harm.

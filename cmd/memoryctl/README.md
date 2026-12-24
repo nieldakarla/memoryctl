@@ -140,7 +140,8 @@ validated before anything is written.
   others. memoryctl normalizes them.
 - Use the same `--provider`, `--command` and `--model` for `embed-sync` and `semantic-search`: vectors from different
   models are not comparable.
-- If you ran `vector-init`, the model must produce 1536-dimensional vectors (see `schema/README.md`).
+- The optional `vector-init` column is filled only by models that produce 1536-dimensional vectors; others work without
+  it (see `schema/README.md`).
 
 ### Example: a local sentence-transformers model
 
