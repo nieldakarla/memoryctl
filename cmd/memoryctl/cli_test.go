@@ -44,7 +44,7 @@ type cliResult struct {
 	exitCode int
 }
 
-func runCLI(t *testing.T, env []string, args ...string) cliResult {
+func cliCommand(t *testing.T, env []string, args ...string) *exec.Cmd {
 	t.Helper()
 	encodedArgs, err := json.Marshal(args)
 	if err != nil {
@@ -56,10 +56,16 @@ func runCLI(t *testing.T, env []string, args ...string) cliResult {
 		"MEMORYCTL_TEST_ARGS="+string(encodedArgs),
 	)
 	cmd.Env = append(cmd.Env, env...)
+	return cmd
+}
+
+func runCLI(t *testing.T, env []string, args ...string) cliResult {
+	t.Helper()
+	cmd := cliCommand(t, env, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err = cmd.Run()
+	err := cmd.Run()
 	result := cliResult{stdout: stdout.String(), stderr: stderr.String()}
 	var exitErr *exec.ExitError
 	switch {
@@ -87,7 +93,7 @@ func cleanEnv() []string {
 func TestCLIUsage(t *testing.T) {
 	for _, args := range [][]string{{"help"}, {"--help"}} {
 		result := runCLI(t, nil, args...)
-		if result.exitCode != 0 || !strings.Contains(result.stderr, "Usage:") {
+		if result.exitCode != 0 || !strings.Contains(result.stderr, "Usage:") || !strings.Contains(result.stderr, "memoryctl mcp --project") {
 			t.Errorf("%v: exit %d, stderr %q", args, result.exitCode, result.stderr)
 		}
 	}
@@ -132,6 +138,7 @@ func TestCLIValidatesFlagsBeforeConnecting(t *testing.T) {
 		{[]string{"add", "--project", "demo", "--title", "x"}, "add requires --project, --type, and --title"},
 		{[]string{"add", "--project", "demo", "--type", "decision", "--title", "x", "--supersedes", "-1"}, "--supersedes must be a positive item id"},
 		{[]string{"search", "--project", "demo"}, "search requires --project and --query"},
+		{[]string{"mcp"}, "mcp requires --project"},
 		{[]string{"status", "--project", "demo", "--id", "1"}, "status requires --project, --id, and --status"},
 		{[]string{"rename-project", "--from", "a", "--to", "b"}, "rerun with --yes"},
 		{[]string{"rename-project", "--from", "a", "--to", "a", "--yes"}, "different --from and --to"},

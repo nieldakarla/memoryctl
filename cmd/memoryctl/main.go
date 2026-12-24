@@ -38,7 +38,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
 
 	command := os.Args[1]
@@ -84,6 +84,9 @@ func main() {
 		err = runLink(ctx, args)
 	case "ref":
 		err = runRef(ctx, args)
+	case "mcp":
+		// Runs until the client disconnects, so it sets its own timeouts.
+		err = runMCP(context.Background(), args)
 	case "import-handoff":
 		err = runImportHandoff(ctx, args)
 	case "purge-imports":
@@ -129,6 +132,7 @@ Usage:
   memoryctl status --project key --id n --status value
   memoryctl link --project key --from n --to n --type relation [flags]
   memoryctl ref --project key --item n --kind file|symbol|commit|doc|test|log|issue|url [flags]
+  memoryctl mcp --project key
   memoryctl import-handoff --project key --file path/to/handoff.md [--rules rules.json] [flags]
   memoryctl purge-imports --project key [--source-kind handoff_import] --yes
 

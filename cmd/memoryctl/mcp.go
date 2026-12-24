@@ -1,0 +1,121 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	projectmemory "github.com/nunseik/memoryctl/internal/memory"
+)
+
+// commandTimeout bounds one CLI command, and one tool call of the MCP server.
+const commandTimeout = 30 * time.Second
+
+// runMCP serves MCP over stdin/stdout until the client disconnects. Stdout
+// carries the protocol, so nothing else may print to it.
+func runMCP(ctx context.Context, args []string) error {
+	fs := newFlagSet("mcp")
+	projectKey := fs.String("project", "", "project key, fixed for every tool call")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*projectKey) == "" {
+		return errors.New("mcp requires --project")
+	}
+
+	connectCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	store, err := openStore(connectCtx)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	return newMCPServer(store, *projectKey).Run(ctx, &mcp.StdioTransport{})
+}
+
+func newMCPServer(store *projectmemory.Store, projectKey string) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{
+		Name:    "memoryctl",
+		Version: strings.TrimPrefix(versionString(), "memoryctl "),
+	}, &mcp.ServerOptions{
+		// Replaces the SDK default, which advertises logging. The tools
+		// capability is added when tools are registered.
+		Capabilities: &mcp.ServerCapabilities{},
+	})
+	addReadTools(server, store, projectKey)
+	return server
+}
+
+type contextToolInput struct {
+	Query string `json:"query,omitempty" jsonschema:"topic of the task, in a few words; omit for a general overview"`
+}
+
+type searchToolInput struct {
+	Query  string `json:"query" jsonschema:"words to look for; an item must contain all of them"`
+	Type   string `json:"type,omitempty" jsonschema:"only items of this type, for example decision, blocker, task, note or checkpoint"`
+	Status string `json:"status,omitempty" jsonschema:"only items with this status, for example open, active, blocked, verified, resolved or superseded"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"maximum number of items (default 10)"`
+}
+
+func addReadTools(server *mcp.Server, store *projectmemory.Store, projectKey string) {
+	closedWorld := false
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &closedWorld}
+
+	addTool(server, &mcp.Tool{
+		Name: "context",
+		Description: "Load a compact summary of this project's memory: latest checkpoint, open blockers, recent decisions " +
+			"and active tasks. Call it before starting meaningful work, with the topic as query.",
+		Annotations: readOnly,
+	}, func(ctx context.Context, input contextToolInput) (any, error) {
+		output, err := loadContextOutput(ctx, store, projectKey, strings.TrimSpace(input.Query))
+		if err != nil {
+			return nil, err
+		}
+		return compactContextOutput(output), nil
+	})
+
+	addTool(server, &mcp.Tool{
+		Name: "search",
+		Description: "Full-text search of this project's memory, returning full items. Use it to find a specific earlier " +
+			"decision, blocker or task. It matches whole words without stemming: search for \"limit\", not \"limiting\".",
+		Annotations: readOnly,
+	}, func(ctx context.Context, input searchToolInput) (any, error) {
+		if strings.TrimSpace(input.Query) == "" {
+			return nil, errors.New("search requires a query")
+		}
+		return store.SearchItems(ctx, projectmemory.SearchFilter{
+			ProjectKey: projectKey,
+			Query:      input.Query,
+			ItemType:   input.Type,
+			Status:     input.Status,
+			Limit:      input.Limit,
+		})
+	})
+}
+
+// addTool registers a tool that returns, as text, the JSON the matching CLI
+// command prints. An error from call becomes a tool error the agent can read.
+func addTool[In any](server *mcp.Server, tool *mcp.Tool, call func(context.Context, In) (any, error)) {
+	mcp.AddTool(server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+		defer cancel()
+
+		output, err := call(ctx, input)
+		if err != nil {
+			return nil, nil, err
+		}
+		encoded, err := json.Marshal(output)
+		if err != nil {
+			return nil, nil, fmt.Errorf("encode output: %w", err)
+		}
+		// No structured content: it had to be an object in earlier protocol
+		// versions, and search returns an array.
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}}}, nil, nil
+	})
+}
