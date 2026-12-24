@@ -149,6 +149,40 @@ func TestIntegrationMCPReadTools(t *testing.T) {
 	client.ok("context", nil)
 }
 
+// Listing tools does not touch the store, so this needs no database.
+func TestMCPToolAnnotations(t *testing.T) {
+	ctx := context.Background()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	server, err := newMCPServer(nil, "project", false).Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	result, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 3 {
+		t.Fatalf("tools/list: %d tools, want 3", len(result.Tools))
+	}
+	for _, tool := range result.Tools {
+		hints := tool.Annotations
+		if hints == nil || hints.OpenWorldHint == nil || *hints.OpenWorldHint {
+			t.Errorf("%s: want openWorldHint false, got %+v", tool.Name, hints)
+			continue
+		}
+		if wantReadOnly := tool.Name != "record"; hints.ReadOnlyHint != wantReadOnly {
+			t.Errorf("%s: readOnlyHint %v, want %v", tool.Name, hints.ReadOnlyHint, wantReadOnly)
+		}
+	}
+}
+
 func TestIntegrationMCPRecord(t *testing.T) {
 	env := requireDB(t).env
 	for _, kind := range []string{"decision", "blocker", "task", "note", "checkpoint"} {

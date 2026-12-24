@@ -114,12 +114,15 @@ type recordToolInput struct {
 }
 
 func addRecordTool(server *mcp.Server, store *projectmemory.Store, projectKey string) {
+	closedWorld := false
 	addTool(server, &mcp.Tool{
 		Name: "record",
 		Description: "Search before creating an item. Record only what a future contributor needs and cannot recover from code or git log: " +
 			"decisions with reasons, non-obvious bugs with their cause and prevention (note), blockers with a next action, " +
 			"or concrete tasks not tracked elsewhere. When a decision changes, pass its old ID as supersedes to avoid two live decisions. " +
 			"After durable progress, write one concise checkpoint with verified state, open blockers and the next step. Refer to items by ID.",
+		// DestructiveHint keeps its default (true): supersedes changes an existing item.
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: &closedWorld},
 	}, func(ctx context.Context, input recordToolInput) (any, error) {
 		item, err := quickAddInput(projectKey, input.Type, input.Title, input.Tags)
 		if err != nil {
